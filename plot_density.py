@@ -6,7 +6,7 @@ Examples:
     python plot_density.py data/Density_for_Cian.xlsx -o map.pdf --marker-size 10
     python plot_density.py data/Density_for_Cian.xlsx --projection robinson
     python plot_density.py data/Density_for_Cian.xlsx --craters
-    python plot_density.py data/Mercury_rock_locations_PROVISIONAL.xlsx --projection north
+    python plot_density.py data/Density_for_Cian.xlsx --no-crop
 """
 
 import argparse
@@ -27,14 +27,12 @@ from shapely.geometry import LineString, MultiLineString, Polygon
 MERCURY_CRS = "IAU_2015:19900"
 MERCURY_RADIUS = 2440530  # m
 
-# Map projections, all with 0 degrees longitude at the centre (or bottom, for
-# north). Equirectangular plots longitude and latitude directly, so it stays in
-# MERCURY_CRS. North is a Lambert equal-area map of the northern hemisphere.
+# Map projections, all centred on 0 degrees longitude. Equirectangular plots
+# longitude and latitude directly, so it stays in MERCURY_CRS.
 PROJECTIONS = {
     "mollweide": f"+proj=moll +lon_0=0 +R={MERCURY_RADIUS} +units=m +type=crs",
     "robinson": f"+proj=robin +lon_0=0 +R={MERCURY_RADIUS} +units=m +type=crs",
     "equirectangular": MERCURY_CRS,
-    "north": f"+proj=laea +lat_0=90 +lon_0=0 +R={MERCURY_RADIUS} +units=m +type=crs",
 }
 
 GRID_COLOR = "#bbbbbb"
@@ -154,13 +152,34 @@ def read_craters(min_diameter_km):
     return gpd.GeoSeries(outlines, crs=MERCURY_CRS)
 
 
-def draw_lonlat_axes(ax):
-    """Set up whole-globe longitude/latitude axes with a grid."""
+def data_latitudes(gdf):
+    """Return the latitude range of the data, rounded outwards to 10 degrees."""
+    south = min(np.floor(gdf.geometry.y.min() / 10) * 10, 80)
+    north = max(np.ceil(gdf.geometry.y.max() / 10) * 10, south + 10)
+    return int(south), int(north)
+
+
+def latitude_lines(south, north):
+    """Return round latitudes from south to north for grid lines."""
+    step = 30 if north - south > 60 else 10
+    return range(-(-south // step) * step, north + 1, step)
+
+
+def format_lon(lon):
+    return f"{abs(lon)}°{'' if lon in (-180, 0, 180) else 'E' if lon > 0 else 'W'}"
+
+
+def format_lat(lat):
+    return f"{abs(lat)}°{'N' if lat > 0 else 'S' if lat < 0 else ''}"
+
+
+def draw_lonlat_axes(ax, south, north):
+    """Set up longitude/latitude axes with a grid."""
     ax.set(
         xlim=(-180, 180),
-        ylim=(-90, 90),
+        ylim=(south, north),
         xticks=range(-180, 181, 30),
-        yticks=range(-90, 91, 30),
+        yticks=latitude_lines(south, north),
         xlabel="Longitude (°E)",
         ylabel="Latitude (°N)",
     )
@@ -168,46 +187,66 @@ def draw_lonlat_axes(ax):
     ax.set_axisbelow(False)  # keep the grid visible on top of data
 
 
-def draw_projected_globe(ax, crs):
-    """Draw the outline of the globe and a labelled 30 degree grid in crs."""
-    lats = np.linspace(-90, 90, 181)
+def map_outline(south, north):
+    """Return the edge of the map, with enough points to follow curves."""
     lons = np.linspace(-180, 180, 361)
-    meridians = [
-        LineString([(lon, lat) for lat in lats]) for lon in range(-150, 151, 30)
-    ]
-    parallels = [LineString([(lon, lat) for lon in lons]) for lat in range(-60, 61, 30)]
-    outline = Polygon(
+    lats = np.linspace(south, north, 181)
+    return Polygon(
         [(-180, lat) for lat in lats]
-        + [(lon, 90) for lon in lons]
+        + [(lon, north) for lon in lons]
         + [(180, lat) for lat in lats[::-1]]
-        + [(lon, -90) for lon in lons[::-1]]
+        + [(lon, south) for lon in lons[::-1]]
     )
+
+
+def draw_projected_map(ax, crs, south, north):
+    """Draw the outline of the map and a labelled grid in crs."""
+    grid_lons = range(-180, 181, 30)
+    grid_lats = latitude_lines(south, north)
+    lats = np.linspace(south, north, 181)
+    meridians = [LineString([(lon, lat) for lat in lats]) for lon in grid_lons]
+    # Parallels are straight lines in these projections
+    parallels = [LineString([(-180, lat), (180, lat)]) for lat in grid_lats]
     grid = gpd.GeoSeries(meridians + parallels, crs=MERCURY_CRS).to_crs(crs)
     grid.plot(ax=ax, color=GRID_COLOR, linewidth=0.5, zorder=2.2)
-    globe = gpd.GeoSeries([outline], crs=MERCURY_CRS).to_crs(crs)
-    globe.boundary.plot(ax=ax, color="black", linewidth=0.8, zorder=3)
+    edge = gpd.GeoSeries([map_outline(south, north)], crs=MERCURY_CRS).to_crs(crs)
+    edge.boundary.plot(ax=ax, color="black", linewidth=0.8, zorder=3)
 
-    # Latitudes go outside the left edge, longitudes along the equator
-    label_lats = range(-60, 61, 30)
-    label_lons = range(-120, 121, 60)
-    left = gpd.GeoSeries.from_xy([-180] * 5, label_lats, crs=MERCURY_CRS).to_crs(crs)
-    equator = gpd.GeoSeries.from_xy(label_lons, [0] * 5, crs=MERCURY_CRS).to_crs(crs)
+    # Latitudes go outside the left edge
     style = {"textcoords": "offset points", "fontsize": 9, "zorder": 4}
-    for lat, point in zip(label_lats, left):
-        text = f"{abs(lat)}°{'N' if lat > 0 else 'S' if lat < 0 else ''}"
-        # Shift labels towards the poles to clear the curved outline
-        offset = (-5, lat / 10)
+    label_lats = [lat for lat in grid_lats if abs(lat) < 90]
+    points = gpd.GeoSeries.from_xy([-180] * len(label_lats), label_lats, crs=MERCURY_CRS)
+    for lat, point in zip(label_lats, points.to_crs(crs)):
         ax.annotate(
-            text, (point.x, point.y), xytext=offset, ha="right", va="center", **style
-        )
-    for lon, point in zip(label_lons, equator):
-        text = f"{abs(lon)}°{'E' if lon > 0 else 'W' if lon < 0 else ''}"
-        ax.annotate(
-            text,
+            format_lat(lat),
             (point.x, point.y),
-            xytext=(0, -4),
+            # Shift labels towards the poles to clear the curved outline
+            xytext=(-5, lat / 10),
+            ha="right",
+            va="center",
+            **style,
+        )
+
+    # Longitudes go outside the bottom or top edge, unless those are the poles
+    label_lons = range(-180, 181, 60)
+    above = south == -90 and north < 90
+    if south > -90:
+        label_lat = south
+    elif above:
+        label_lat = north
+    else:
+        label_lat = 0
+        label_lons = range(-120, 121, 60)
+    points = gpd.GeoSeries.from_xy(
+        label_lons, [label_lat] * len(label_lons), crs=MERCURY_CRS
+    )
+    for lon, point in zip(label_lons, points.to_crs(crs)):
+        ax.annotate(
+            format_lon(lon),
+            (point.x, point.y),
+            xytext=(0, 4 if above else -4),
             ha="center",
-            va="top",
+            va="bottom" if above else "top",
             # White edge keeps the label readable on top of data
             path_effects=[withStroke(linewidth=2.5, foreground="white")],
             **style,
@@ -215,48 +254,26 @@ def draw_projected_globe(ax, crs):
     ax.set_axis_off()
 
 
-def draw_northern_hemisphere(ax, crs):
-    """Draw the equator and a labelled 30 degree grid, seen from above the pole."""
-    lons = np.linspace(-180, 180, 721)
-    label_lons = range(-150, 181, 30)
-    meridians = [LineString([(lon, 0), (lon, 90)]) for lon in label_lons]
-    parallels = [LineString([(lon, lat) for lon in lons]) for lat in (30, 60)]
-    equator = LineString([(lon, 0) for lon in lons])
-    grid = gpd.GeoSeries(meridians + parallels, crs=MERCURY_CRS).to_crs(crs)
-    grid.plot(ax=ax, color=GRID_COLOR, linewidth=0.5, zorder=2.2)
-    edge = gpd.GeoSeries([equator], crs=MERCURY_CRS).to_crs(crs)
-    edge.plot(ax=ax, color="black", linewidth=0.8, zorder=3)
-
-    style = {"textcoords": "offset points", "ha": "center", "fontsize": 9, "zorder": 4}
-    points = gpd.GeoSeries.from_xy(label_lons, [0] * 12, crs=MERCURY_CRS).to_crs(crs)
-    for lon, point in zip(label_lons, points):
-        text = f"{abs(lon)}°{'' if lon in (0, 180) else 'E' if lon > 0 else 'W'}"
-        angle = np.arctan2(point.y, point.x)
-        offset = (20 * np.cos(angle), 12 * np.sin(angle))
-        ax.annotate(text, (point.x, point.y), xytext=offset, va="center", **style)
-    # Label the parallels along the 0 degree meridian
-    points = gpd.GeoSeries.from_xy([0, 0], [30, 60], crs=MERCURY_CRS).to_crs(crs)
-    for lat, point in zip((30, 60), points):
-        ax.annotate(
-            f"{lat}°N",
-            (point.x, point.y),
-            xytext=(0, -3),
-            va="top",
-            path_effects=[withStroke(linewidth=2.5, foreground="white")],
-            **style,
-        )
-    ax.set_axis_off()
-
-
 def plot_map(
-    gdf, column, projection, marker_size=None, craters=None, cmap="viridis"
+    gdf,
+    column,
+    projection,
+    latitudes=(-90, 90),
+    marker_size=None,
+    craters=None,
+    cmap="viridis",
 ):
     """Plot values on a map of Mercury, optionally with crater outlines.
 
-    Draws grid cells, or points if marker_size is given.
+    Draws grid cells, or points if marker_size is given. The map covers the given
+    (south, north) latitudes and all longitudes.
     """
     crs = PROJECTIONS[projection]
-    figsize = (8.5, 7) if projection == "north" else (11, 5.5)
+    south, north = latitudes
+    # Fit the figure around the map
+    outline = gpd.GeoSeries([map_outline(south, north)], crs=MERCURY_CRS).to_crs(crs)
+    left, bottom, right, top = outline.total_bounds
+    figsize = (11, max(9 * (top - bottom) / (right - left) + 1, 3))
     fig, ax = plt.subplots(figsize=figsize, layout="constrained")
     if marker_size is None:
         gdf = points_to_cells(gdf)
@@ -282,14 +299,13 @@ def plot_map(
     if craters is not None:
         craters.to_crs(crs).plot(ax=ax, color=CRATER_COLOR, linewidth=0.5, zorder=2.6)
     if projection == "equirectangular":
-        draw_lonlat_axes(ax)
-    elif projection == "north":
-        draw_northern_hemisphere(ax, crs)
+        draw_lonlat_axes(ax, south, north)
     else:
-        draw_projected_globe(ax, crs)
+        draw_projected_map(ax, crs, south, north)
     # geopandas can stretch longitude/latitude maps based on the data's latitude
     ax.set_aspect("equal")
-    ax.set_title("Density on Mercury" if is_density else "Mercury")
+    # Leave room for longitude labels, which can be along the top edge
+    ax.set_title("Density on Mercury" if is_density else "Mercury", pad=18)
     return fig
 
 
@@ -313,7 +329,14 @@ def main():
         "--projection",
         choices=PROJECTIONS,
         default="mollweide",
-        help="map projection (simple orthogonal grid: equirectangular, northern hemisphere: north, default: %(default)s)",
+        help="map projection (simple orthogonal grid: equirectangular, default: %(default)s)",
+    )
+    parser.add_argument(
+        "--crop",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="crop the map to the latitudes of the data, or show the whole globe "
+        "with --no-crop (default: crop)",
     )
     parser.add_argument(
         "--cmap",
@@ -359,28 +382,23 @@ def main():
     if marker_size is None and not is_gridded(gdf):
         print(f"Data is not on a {CELL_SIZE} degree grid, so drawing points")
         marker_size = DEFAULT_MARKER_SIZE
-    if args.projection == "north":
-        northern = gdf[gdf.geometry.y >= 0]
-        if northern.empty:
-            raise SystemExit("No data in the northern hemisphere")
-        if len(northern) < len(gdf):
-            print(f"Leaving out {len(gdf) - len(northern)} points south of the equator")
-        gdf = northern
+    south, north = data_latitudes(gdf) if args.crop else (-90, 90)
+    print(f"Map covers latitudes {format_lat(south)} to {format_lat(north)}")
     craters = None
     if args.craters:
         if not CRATER_FILE.is_file():
             parser.error(f"crater catalogue not found: {CRATER_FILE}")
         craters = read_craters(args.min_crater_diameter)
-        if args.projection == "north":
-            craters = craters.intersection(box(-180, 0, 180, 90))
-            craters = craters[~craters.is_empty]
-        if craters.empty:
-            parser.error(f"no craters of {args.min_crater_diameter:g} km or more")
+        craters = craters.intersection(box(-180, south, 180, north))
+        craters = craters[~craters.is_empty]
         print(f"Drawing {len(craters)} craters")
+        if craters.empty:
+            craters = None
     fig = plot_map(
         gdf,
         column,
         args.projection,
+        (south, north),
         marker_size,
         craters,
         cmap=args.cmap,
