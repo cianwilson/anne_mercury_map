@@ -5,8 +5,12 @@ Examples:
     python plot_density.py data/Density_for_Cian.xlsx
     python plot_density.py data/Density_for_Cian.xlsx -o map.pdf --marker-size 10
     python plot_density.py data/Density_for_Cian.xlsx --projection robinson
-    python plot_density.py data/Density_for_Cian.xlsx --craters
+    python plot_density.py data/Density_for_Cian.xlsx --no-craters
+    python plot_density.py data/Density_for_Cian.xlsx --basins
+    python plot_density.py data/Density_for_Cian.xlsx --basins all
+    python plot_density.py data/Density_for_Cian.xlsx --column crystalline --label "Crystalline density (kg m$^{-3}$)"
     python plot_density.py data/Density_for_Cian.xlsx --no-crop
+    python plot_density.py data/Density_for_Cian.xlsx --projection equirectangular --lat-stretch 2
 """
 
 import argparse
@@ -27,8 +31,9 @@ from shapely.geometry import LineString, MultiLineString, Polygon
 MERCURY_CRS = "IAU_2015:19900"
 MERCURY_RADIUS = 2440530  # m
 
-# Map projections, all centred on 0 degrees longitude. Equirectangular plots
-# longitude and latitude directly, so it stays in MERCURY_CRS.
+# Map projections. Equirectangular plots longitude and latitude directly, so it
+# stays in MERCURY_CRS. The others are centred on 0 degrees, and to_map shifts
+# longitudes by 180 degrees first so that the maps run from 0 to 360.
 PROJECTIONS = {
     "mollweide": f"+proj=moll +lon_0=0 +R={MERCURY_RADIUS} +units=m +type=crs",
     "robinson": f"+proj=robin +lon_0=0 +R={MERCURY_RADIUS} +units=m +type=crs",
@@ -37,6 +42,7 @@ PROJECTIONS = {
 
 GRID_COLOR = "#bbbbbb"
 CRATER_COLOR = "#444444"
+BASIN_COLOR = "#111111"
 
 # Density column to use when a file has several and --column is not given
 DEFAULT_DENSITY = "g045"
@@ -48,6 +54,41 @@ DEFAULT_MARKER_SIZE = 4  # for data that is not on the grid
 # Hall et al. (2020), MIXS Crater Catalogue, University of Leicester, CC0.
 # https://doi.org/10.25392/leicester.data.12045216.v1
 CRATER_FILE = Path(__file__).resolve().parent / "data" / "MIXS_Crater_Catalogue.csv"
+
+# Orgel et al. (2020), impact basins of 300 km or more, Mendeley Data, CC0.
+# https://doi.org/10.17632/vf2sfbdvzr.1
+BASIN_FILE = (
+    Path(__file__).resolve().parent
+    / "data"
+    / "Orgel_etal_Mercury basins_data repository file"
+    / "Basin_Density"
+    / "CRATER_Csilla_Basins_2018_V5_All_Basins.shp"
+)
+# Line style for each confidence level in the catalogue
+BASIN_STYLES = {"Certain": "-", "Probable": "--", "Suggestion": ":"}
+BASIN_LABELS = {
+    "Certain": "Certain basin",
+    "Probable": "Probable basin",
+    "Suggestion": "Suggested basin",
+}
+# Confidence levels drawn by each --basins choice
+BASIN_CHOICES = {
+    "certain": ["Certain"],
+    "probable": ["Certain", "Probable"],
+    "all": list(BASIN_STYLES),
+}
+
+
+def to_map(geo, crs):
+    """Return a GeoSeries or GeoDataFrame in MERCURY_CRS converted to crs."""
+    if crs == MERCURY_CRS:
+        return geo
+    # PROJ wraps longitudes to -180 to 180 around the centre of the map, which
+    # would put 0 and 360 in the same place.
+    shifted = geo.geometry.translate(xoff=-180)
+    if isinstance(geo, gpd.GeoDataFrame):
+        shifted = geo.set_geometry(shifted)
+    return shifted.to_crs(crs)
 
 
 def find_column(df, keyword):
@@ -99,8 +140,8 @@ def read_data(path, column=None):
     if not complete["latitude"].between(-90, 90).all():
         raise SystemExit("Found latitudes outside -90 to 90 degrees")
 
-    # Accept either 0 to 360 or -180 to 180 longitudes
-    longitude = (complete["longitude"] + 180) % 360 - 180
+    # Accept either 0 to 360 or -180 to 180 longitudes, and plot 0 to 360
+    longitude = complete["longitude"] % 360
     gdf = gpd.GeoDataFrame(
         complete[["value"]],
         geometry=gpd.points_from_xy(longitude, complete["latitude"]),
@@ -124,7 +165,7 @@ def points_to_cells(gdf):
 
 
 def crater_outline(longitude, latitude, diameter_km):
-    """Return a circle on the sphere as lines, split where it crosses 180 degrees."""
+    """Return a circle on the sphere as lines, split where it crosses 0 degrees."""
     radius = diameter_km * 1000 / 2 / MERCURY_RADIUS  # angle from the centre
     bearing = np.linspace(0, 2 * np.pi, 361)
     lon0, lat0 = np.radians([longitude, latitude])
@@ -135,7 +176,7 @@ def crater_outline(longitude, latitude, diameter_km):
         np.sin(bearing) * np.sin(radius) * np.cos(lat0),
         np.cos(radius) - np.sin(lat0) * sin_lat,
     )
-    lon = (np.degrees(lon) + 180) % 360 - 180
+    lon = np.degrees(lon) % 360
     points = np.column_stack([lon, np.degrees(np.arcsin(np.clip(sin_lat, -1, 1)))])
     breaks = np.flatnonzero(np.abs(np.diff(lon)) > 180) + 1
     return MultiLineString([part for part in np.split(points, breaks) if len(part) > 1])
@@ -152,6 +193,32 @@ def read_craters(min_diameter_km):
     return gpd.GeoSeries(outlines, crs=MERCURY_CRS)
 
 
+def read_basins(choice):
+    """Read the outlines of basins with the confidence levels for choice.
+
+    Returns a GeoDataFrame with a "confidence" column.
+    """
+    df = gpd.read_file(BASIN_FILE, ignore_geometry=True)
+    df = df[df["Confidence"].isin(BASIN_CHOICES[choice])]
+    # Circles from the centres and diameters, like the craters. The published
+    # outlines have false edges where they cross the edge of the map.
+    outlines = [
+        crater_outline(*row)
+        for row in df[["x_coord", "y_coord", "Diam_km"]].itertuples(index=False)
+    ]
+    return gpd.GeoDataFrame(
+        {"confidence": df["Confidence"].to_numpy()}, geometry=outlines, crs=MERCURY_CRS
+    )
+
+
+def crop_lines(geo, south, north):
+    """Return the parts of the lines in geo between latitudes south and north."""
+    cropped = geo.geometry.intersection(box(0, south, 360, north))
+    if isinstance(geo, gpd.GeoDataFrame):
+        cropped = geo.set_geometry(cropped)
+    return cropped[~cropped.is_empty]
+
+
 def data_latitudes(gdf):
     """Return the latitude range of the data, rounded outwards to 10 degrees."""
     south = min(np.floor(gdf.geometry.y.min() / 10) * 10, 80)
@@ -166,7 +233,7 @@ def latitude_lines(south, north):
 
 
 def format_lon(lon):
-    return f"{abs(lon)}°{'' if lon in (-180, 0, 180) else 'E' if lon > 0 else 'W'}"
+    return f"{lon}°E"
 
 
 def format_lat(lat):
@@ -176,9 +243,9 @@ def format_lat(lat):
 def draw_lonlat_axes(ax, south, north):
     """Set up longitude/latitude axes with a grid."""
     ax.set(
-        xlim=(-180, 180),
+        xlim=(0, 360),
         ylim=(south, north),
-        xticks=range(-180, 181, 30),
+        xticks=range(0, 361, 30),
         yticks=latitude_lines(south, north),
         xlabel="Longitude (°E)",
         ylabel="Latitude (°N)",
@@ -189,34 +256,34 @@ def draw_lonlat_axes(ax, south, north):
 
 def map_outline(south, north):
     """Return the edge of the map, with enough points to follow curves."""
-    lons = np.linspace(-180, 180, 361)
+    lons = np.linspace(0, 360, 361)
     lats = np.linspace(south, north, 181)
     return Polygon(
-        [(-180, lat) for lat in lats]
+        [(0, lat) for lat in lats]
         + [(lon, north) for lon in lons]
-        + [(180, lat) for lat in lats[::-1]]
+        + [(360, lat) for lat in lats[::-1]]
         + [(lon, south) for lon in lons[::-1]]
     )
 
 
 def draw_projected_map(ax, crs, south, north):
     """Draw the outline of the map and a labelled grid in crs."""
-    grid_lons = range(-180, 181, 30)
+    grid_lons = range(0, 361, 30)
     grid_lats = latitude_lines(south, north)
     lats = np.linspace(south, north, 181)
     meridians = [LineString([(lon, lat) for lat in lats]) for lon in grid_lons]
     # Parallels are straight lines in these projections
-    parallels = [LineString([(-180, lat), (180, lat)]) for lat in grid_lats]
-    grid = gpd.GeoSeries(meridians + parallels, crs=MERCURY_CRS).to_crs(crs)
+    parallels = [LineString([(0, lat), (360, lat)]) for lat in grid_lats]
+    grid = to_map(gpd.GeoSeries(meridians + parallels, crs=MERCURY_CRS), crs)
     grid.plot(ax=ax, color=GRID_COLOR, linewidth=0.5, zorder=2.2)
-    edge = gpd.GeoSeries([map_outline(south, north)], crs=MERCURY_CRS).to_crs(crs)
+    edge = to_map(gpd.GeoSeries([map_outline(south, north)], crs=MERCURY_CRS), crs)
     edge.boundary.plot(ax=ax, color="black", linewidth=0.8, zorder=3)
 
     # Latitudes go outside the left edge
     style = {"textcoords": "offset points", "fontsize": 9, "zorder": 4}
     label_lats = [lat for lat in grid_lats if abs(lat) < 90]
-    points = gpd.GeoSeries.from_xy([-180] * len(label_lats), label_lats, crs=MERCURY_CRS)
-    for lat, point in zip(label_lats, points.to_crs(crs)):
+    points = gpd.GeoSeries.from_xy([0] * len(label_lats), label_lats, crs=MERCURY_CRS)
+    for lat, point in zip(label_lats, to_map(points, crs)):
         ax.annotate(
             format_lat(lat),
             (point.x, point.y),
@@ -228,7 +295,7 @@ def draw_projected_map(ax, crs, south, north):
         )
 
     # Longitudes go outside the bottom or top edge, unless those are the poles
-    label_lons = range(-180, 181, 60)
+    label_lons = range(0, 361, 60)
     above = south == -90 and north < 90
     if south > -90:
         label_lat = south
@@ -236,11 +303,11 @@ def draw_projected_map(ax, crs, south, north):
         label_lat = north
     else:
         label_lat = 0
-        label_lons = range(-120, 121, 60)
+        label_lons = range(60, 301, 60)
     points = gpd.GeoSeries.from_xy(
         label_lons, [label_lat] * len(label_lons), crs=MERCURY_CRS
     )
-    for lon, point in zip(label_lons, points.to_crs(crs)):
+    for lon, point in zip(label_lons, to_map(points, crs)):
         ax.annotate(
             format_lon(lon),
             (point.x, point.y),
@@ -256,24 +323,29 @@ def draw_projected_map(ax, crs, south, north):
 
 def plot_map(
     gdf,
-    column,
+    label,
     projection,
     latitudes=(-90, 90),
     marker_size=None,
     craters=None,
+    basins=None,
     cmap="viridis",
+    lat_stretch=1,
 ):
-    """Plot values on a map of Mercury, optionally with crater outlines.
+    """Plot values on a map of Mercury, optionally with crater and basin outlines.
 
+    label goes on the colour bar.
     Draws grid cells, or points if marker_size is given. The map covers the given
-    (south, north) latitudes and all longitudes.
+    (south, north) latitudes and all longitudes. lat_stretch is the length of a degree
+    of latitude relative to a degree of longitude, for the equirectangular projection.
     """
     crs = PROJECTIONS[projection]
     south, north = latitudes
     # Fit the figure around the map
-    outline = gpd.GeoSeries([map_outline(south, north)], crs=MERCURY_CRS).to_crs(crs)
+    outline = to_map(gpd.GeoSeries([map_outline(south, north)], crs=MERCURY_CRS), crs)
     left, bottom, right, top = outline.total_bounds
-    figsize = (11, max(9 * (top - bottom) / (right - left) + 1, 3))
+    height = 9 * lat_stretch * (top - bottom) / (right - left)
+    figsize = (11, max(height + 1, 3))
     fig, ax = plt.subplots(figsize=figsize, layout="constrained")
     if marker_size is None:
         gdf = points_to_cells(gdf)
@@ -281,8 +353,7 @@ def plot_map(
         style = {"edgecolor": "face", "linewidth": 0.2}
     else:
         style = {"markersize": marker_size, "linewidth": 0}
-    is_density = "density" in column.lower()
-    gdf.to_crs(crs).plot(
+    to_map(gdf, crs).plot(
         ax=ax,
         column="value",
         cmap=cmap,
@@ -290,22 +361,28 @@ def plot_map(
         rasterized=True,  # keeps PDF and SVG files small
         legend=True,
         legend_kwds={
-            "label": "Density (kg m$^{-3}$)" if is_density else column,
+            "label": label,
             "shrink": 0.8,
             "pad": 0.02,
         },
         **style,
     )
     if craters is not None:
-        craters.to_crs(crs).plot(ax=ax, color=CRATER_COLOR, linewidth=0.5, zorder=2.6)
+        to_map(craters, crs).plot(ax=ax, color=CRATER_COLOR, linewidth=0.5, zorder=2.6)
+    if basins is not None:
+        handles = []
+        for confidence, group in basins.groupby("confidence"):
+            style = {"color": BASIN_COLOR, "linestyle": BASIN_STYLES[confidence]}
+            to_map(group, crs).plot(ax=ax, linewidth=1, zorder=2.7, **style)
+            handles.append(plt.Line2D([], [], label=BASIN_LABELS[confidence], **style))
+        if len(handles) > 1:
+            fig.legend(handles=handles, loc="outside lower center", ncols=len(handles))
     if projection == "equirectangular":
         draw_lonlat_axes(ax, south, north)
     else:
         draw_projected_map(ax, crs, south, north)
     # geopandas can stretch longitude/latitude maps based on the data's latitude
-    ax.set_aspect("equal")
-    # Leave room for longitude labels, which can be along the top edge
-    ax.set_title("Density on Mercury" if is_density else "Mercury", pad=18)
+    ax.set_aspect(lat_stretch)
     return fig
 
 
@@ -326,10 +403,23 @@ def main():
         f"(default: the density column, or the {DEFAULT_DENSITY} one if there are several)",
     )
     parser.add_argument(
+        "--label",
+        help="colour bar label (default: the --column argument, or "
+        "'Density (kg m^-3)' without it)",
+    )
+    parser.add_argument(
         "--projection",
         choices=PROJECTIONS,
-        default="mollweide",
-        help="map projection (simple orthogonal grid: equirectangular, default: %(default)s)",
+        default="equirectangular",
+        help="map projection (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--lat-stretch",
+        type=float,
+        default=1,
+        metavar="FACTOR",
+        help="stretch the latitude axis by this factor, only with the default equirectangular projection "
+        "(default: %(default)s, the same scale as longitude)",
     )
     parser.add_argument(
         "--crop",
@@ -346,8 +436,10 @@ def main():
     )
     parser.add_argument(
         "--craters",
-        action="store_true",
-        help="draw crater outlines on top of the data, as circles",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="draw crater outlines on top of the data, as circles, or leave them "
+        "out with --no-craters (default: draw them)",
     )
     parser.add_argument(
         "--min-crater-diameter",
@@ -355,6 +447,15 @@ def main():
         default=100,
         metavar="KM",
         help="smallest crater drawn by --craters, in km (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--basins",
+        nargs="?",
+        const="certain",
+        choices=BASIN_CHOICES,
+        help="draw impact basin outlines from Orgel et al. (2020), as circles: "
+        "certain basins (the default with no choice), probable to add the probable "
+        "ones, or all to add the suggested ones too",
     )
     parser.add_argument(
         "--marker-size",
@@ -374,6 +475,10 @@ def main():
             f"unknown colormap '{args.cmap}', see "
             "https://matplotlib.org/stable/gallery/color/colormap_reference.html"
         )
+    if not 0 < args.lat_stretch < float("inf"):
+        parser.error("--lat-stretch must be a number above 0")
+    if args.lat_stretch != 1 and args.projection != "equirectangular":
+        parser.error("--lat-stretch only works with --projection equirectangular")
     output = args.output or Path(f"{args.input.stem}.png")
 
     gdf, column = read_data(args.input, args.column)
@@ -388,20 +493,29 @@ def main():
     if args.craters:
         if not CRATER_FILE.is_file():
             parser.error(f"crater catalogue not found: {CRATER_FILE}")
-        craters = read_craters(args.min_crater_diameter)
-        craters = craters.intersection(box(-180, south, 180, north))
-        craters = craters[~craters.is_empty]
+        craters = crop_lines(read_craters(args.min_crater_diameter), south, north)
         print(f"Drawing {len(craters)} craters")
         if craters.empty:
             craters = None
+    basins = None
+    if args.basins:
+        if not BASIN_FILE.is_file():
+            parser.error(f"basin catalogue not found: {BASIN_FILE}")
+        basins = crop_lines(read_basins(args.basins), south, north)
+        print(f"Drawing {len(basins)} basins")
+        if basins.empty:
+            basins = None
+    label = args.label or args.column or "Density (kg m$^{-3}$)"
     fig = plot_map(
         gdf,
-        column,
+        label,
         args.projection,
         (south, north),
         marker_size,
         craters,
+        basins,
         cmap=args.cmap,
+        lat_stretch=args.lat_stretch,
     )
     fig.savefig(output, dpi=args.dpi)
     print(f"Plotted {len(gdf)} points to {output}")
